@@ -1,7 +1,8 @@
 // png-squeeze entry: recompress each input screenshot into the smallest lossless PNG we can
 // produce with Node's built-in zlib. For every image we decode it to RGBA, look at what the
 // pixels allow (palette, grey, RGB+tRNS, ...), build a few candidate sample streams, filter
-// each one two ways, deflate at level 9, and keep the smallest complete file.
+// each one every way that might win, rank the results with fast trial deflates, spend the
+// expensive level-9 deflates on the finalists, and keep the smallest complete file.
 //
 // Run: node main.ts   (reads /input/<id>/image.png, writes /output/<id>/image.png;
 // MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR override the roots.)
@@ -328,8 +329,9 @@ function filterOneRow(kind, row, rowAbove, bpp, out) {
   }
 }
 
-// Cost of a filtered row: bytes read as signed values, summed absolutely (MSAD heuristic).
+// Row-cost heuristics for adaptive filter choice. Each scores one filtered row; lower wins.
 function signedByteCost(row) {
+  // Bytes read as signed values, summed absolutely (the classic MSAD heuristic).
   let sum = 0;
   for (let i = 0; i < row.length; i++) {
     const v = row[i];
@@ -338,35 +340,82 @@ function signedByteCost(row) {
   return sum;
 }
 
-// Build the filtered scanline buffer (filter byte + filtered row, per row).
-// mode: 'adaptive' picks the cheapest filter per row; a number 0..4 forces that filter.
-function buildFiltered(samples, width, height, bpp, mode) {
+const ENTROPY_FREQ = new Int32Array(256);
+
+function entropyCost(row) {
+  // Order-0 entropy of the filtered bytes, in bits for the whole row.
+  ENTROPY_FREQ.fill(0);
+  for (let i = 0; i < row.length; i++) ENTROPY_FREQ[row[i]]++;
+  let bits = 0;
+  const n = row.length;
+  for (let i = 0; i < 256; i++) {
+    const f = ENTROPY_FREQ[i];
+    if (f !== 0) bits -= f * Math.log2(f / n);
+  }
+  return bits;
+}
+
+function deltaEntropyCost(row) {
+  // Entropy of the byte-to-byte differences inside the filtered row; rewards rows whose
+  // filtered bytes drift slowly, which deflate's matches like.
+  ENTROPY_FREQ.fill(0);
+  for (let i = 1; i < row.length; i++) ENTROPY_FREQ[(row[i] - row[i - 1]) & 0xff]++;
+  let bits = 0;
+  const n = row.length - 1;
+  for (let i = 0; i < 256; i++) {
+    const f = ENTROPY_FREQ[i];
+    if (f !== 0) bits -= f * Math.log2(f / n);
+  }
+  return bits;
+}
+
+const ADAPTIVE_COSTS = [
+  ['msad', signedByteCost],
+  ['entropy', entropyCost],
+  ['delta-entropy', deltaEntropyCost],
+];
+
+// Build every filtered variant of a sample stream in one pass over the rows: the five
+// fixed-filter streams plus one adaptive stream per cost heuristic. On synthetic
+// screenshots the unfiltered stream often wins outright (whole rows repeat verbatim),
+// so no variant is assumed better in advance; the caller ranks them by trial deflate.
+function buildFilteredVariants(samples, width, height, bpp) {
   const rowBytes = width * bpp;
-  const filtered = new Uint8Array(height * (rowBytes + 1));
+  const variants = [];
+  for (let kind = 0; kind < 5; kind++) {
+    variants.push({ name: 'fixed-' + kind, data: new Uint8Array(height * (rowBytes + 1)) });
+  }
+  for (const [name] of ADAPTIVE_COSTS) {
+    variants.push({ name: 'adaptive-' + name, data: new Uint8Array(height * (rowBytes + 1)) });
+  }
   const scratch = [new Uint8Array(rowBytes), new Uint8Array(rowBytes), new Uint8Array(rowBytes), new Uint8Array(rowBytes), new Uint8Array(rowBytes)];
   for (let y = 0; y < height; y++) {
     const row = samples.subarray(y * rowBytes, (y + 1) * rowBytes);
     const above = y === 0 ? null : samples.subarray((y - 1) * rowBytes, y * rowBytes);
     const dst = y * (rowBytes + 1);
-    if (mode === 'adaptive') {
+    for (let kind = 0; kind < 5; kind++) {
+      filterOneRow(kind, row, above, bpp, scratch[kind]);
+      const fixed = variants[kind].data;
+      fixed[dst] = kind;
+      fixed.set(scratch[kind], dst + 1);
+    }
+    for (let a = 0; a < ADAPTIVE_COSTS.length; a++) {
+      const costFn = ADAPTIVE_COSTS[a][1];
       let bestKind = 0;
       let bestCost = Infinity;
       for (let kind = 0; kind < 5; kind++) {
-        filterOneRow(kind, row, above, bpp, scratch[kind]);
-        const cost = signedByteCost(scratch[kind]);
+        const cost = costFn(scratch[kind]);
         if (cost < bestCost) {
           bestCost = cost;
           bestKind = kind;
         }
       }
-      filtered[dst] = bestKind;
-      filtered.set(scratch[bestKind], dst + 1);
-    } else {
-      filtered[dst] = mode;
-      filterOneRow(mode, row, above, bpp, filtered.subarray(dst + 1, dst + 1 + rowBytes));
+      const adaptive = variants[5 + a].data;
+      adaptive[dst] = bestKind;
+      adaptive.set(scratch[bestKind], dst + 1);
     }
   }
-  return filtered;
+  return variants;
 }
 
 // ---------------------------------------------------------------- PNG writing
@@ -409,35 +458,34 @@ function squeezeImage(fileBytes) {
   const info = analysePixels(rgba);
   const candidates = buildCandidates(rgba, width, height, info);
 
-  // Work budget: big streams get fewer deflate attempts so the whole run stays in time.
-  const biggestStream = Math.max(...candidates.map((c) => c.samples.length));
-  const maxAttempts = biggestStream > 2000000 ? 4 : 8;
-
-  const attempts = [];
-  for (const candidate of candidates) {
-    attempts.push({ candidate, filtered: buildFiltered(candidate.samples, width, height, candidate.bpp, 'adaptive') });
-    attempts.push({ candidate, filtered: buildFiltered(candidate.samples, width, height, candidate.bpp, 4) });
-  }
-
+  // Phase 1: build every filtered variant of every candidate and rank them with a fast
+  // level-6 deflate. The level-6 results are valid PNGs themselves, so the best of them
+  // is kept as the fallback answer.
+  const ranked = [];
   let bestPng = null;
-  let bestFiltered = null;
-  let bestCandidate = null;
-  let used = 0;
-  for (const attempt of attempts) {
-    if (used >= maxAttempts) break;
-    used++;
-    const compressed = deflateSync(attempt.filtered, { level: 9, memLevel: 9 });
-    const png = assemblePng(width, height, attempt.candidate, compressed);
-    if (bestPng === null || png.length < bestPng.length) {
-      bestPng = png;
-      bestFiltered = attempt.filtered;
-      bestCandidate = attempt.candidate;
+  for (const candidate of candidates) {
+    const variants = buildFilteredVariants(candidate.samples, width, height, candidate.bpp);
+    for (const variant of variants) {
+      const compressed = deflateSync(variant.data, { level: 6 });
+      const png = assemblePng(width, height, candidate, compressed);
+      ranked.push({ candidate, filtered: variant.data, trialSize: png.length });
+      if (bestPng === null || png.length < bestPng.length) bestPng = png;
     }
   }
-  // One extra shot at the winning stream with the filtered-data deflate strategy.
-  if (used < maxAttempts && bestFiltered !== null) {
-    const compressed = deflateSync(bestFiltered, { level: 9, memLevel: 9, strategy: ZC.Z_FILTERED });
-    const png = assemblePng(width, height, bestCandidate, compressed);
+  ranked.sort((a, b) => a.trialSize - b.trialSize);
+
+  // Phase 2: spend the expensive level-9 deflates on the few streams that ranked best.
+  // (Measured on the practice set: memLevel 8 beats 9, and the Z_FILTERED strategy wins
+  // on some streams, so both get a shot; one memLevel-9 shot on the leader for luck.)
+  const finalists = ranked.slice(0, 3);
+  const finalShots = [];
+  for (const f of finalists) finalShots.push({ entry: f, opts: { level: 9 } });
+  for (const f of finalists.slice(0, 2)) finalShots.push({ entry: f, opts: { level: 9, strategy: ZC.Z_FILTERED } });
+  if (finalists.length > 0) finalShots.push({ entry: finalists[0], opts: { level: 9, memLevel: 9 } });
+
+  for (const shot of finalShots) {
+    const compressed = deflateSync(shot.entry.filtered, shot.opts);
+    const png = assemblePng(width, height, shot.entry.candidate, compressed);
     if (png.length < bestPng.length) bestPng = png;
   }
   return bestPng;
