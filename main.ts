@@ -375,6 +375,44 @@ const ADAPTIVE_COSTS = [
   ['delta-entropy', deltaEntropyCost],
 ];
 
+// A second-round adaptive variant: score each row's filtered bytes with the *global*
+// byte frequencies of the locally-entropy-chosen stream, instead of the row's own.
+// Rows then prefer filters whose output bytes are common across the whole image,
+// which is what deflate's Huffman table rewards.
+function buildGlobalEntropyVariant(samples, width, height, bpp, referenceData) {
+  const rowBytes = width * bpp;
+  const freq = new Float64Array(256);
+  for (let y = 0; y < height; y++) {
+    const base = y * (rowBytes + 1) + 1;
+    for (let i = 0; i < rowBytes; i++) freq[referenceData[base + i]]++;
+  }
+  const total = width * height * bpp;
+  const byteCost = new Float64Array(256);
+  for (let i = 0; i < 256; i++) byteCost[i] = -Math.log2((freq[i] + 1) / (total + 256));
+  const data = new Uint8Array(height * (rowBytes + 1));
+  const scratch = [new Uint8Array(rowBytes), new Uint8Array(rowBytes), new Uint8Array(rowBytes), new Uint8Array(rowBytes), new Uint8Array(rowBytes)];
+  for (let y = 0; y < height; y++) {
+    const row = samples.subarray(y * rowBytes, (y + 1) * rowBytes);
+    const above = y === 0 ? null : samples.subarray((y - 1) * rowBytes, y * rowBytes);
+    const dst = y * (rowBytes + 1);
+    let bestKind = 0;
+    let bestCost = Infinity;
+    for (let kind = 0; kind < 5; kind++) {
+      filterOneRow(kind, row, above, bpp, scratch[kind]);
+      let cost = 0;
+      const filteredRow = scratch[kind];
+      for (let i = 0; i < rowBytes; i++) cost += byteCost[filteredRow[i]];
+      if (cost < bestCost) {
+        bestCost = cost;
+        bestKind = kind;
+      }
+    }
+    data[dst] = bestKind;
+    data.set(scratch[bestKind], dst + 1);
+  }
+  return { name: 'adaptive-global-entropy', data };
+}
+
 // Build every filtered variant of a sample stream in one pass over the rows: the five
 // fixed-filter streams plus one adaptive stream per cost heuristic. On synthetic
 // screenshots the unfiltered stream often wins outright (whole rows repeat verbatim),
@@ -465,6 +503,8 @@ function squeezeImage(fileBytes) {
   let bestPng = null;
   for (const candidate of candidates) {
     const variants = buildFilteredVariants(candidate.samples, width, height, candidate.bpp);
+    const entropyVariant = variants.find((v) => v.name === 'adaptive-entropy');
+    variants.push(buildGlobalEntropyVariant(candidate.samples, width, height, candidate.bpp, entropyVariant.data));
     for (const variant of variants) {
       const compressed = deflateSync(variant.data, { level: 6 });
       const png = assemblePng(width, height, candidate, compressed);
@@ -477,7 +517,7 @@ function squeezeImage(fileBytes) {
   // Phase 2: spend the expensive level-9 deflates on the few streams that ranked best.
   // (Measured on the practice set: memLevel 8 beats 9, and the Z_FILTERED strategy wins
   // on some streams, so both get a shot; one memLevel-9 shot on the leader for luck.)
-  const finalists = ranked.slice(0, 3);
+  const finalists = ranked.slice(0, 4);
   const finalShots = [];
   for (const f of finalists) finalShots.push({ entry: f, opts: { level: 9 } });
   for (const f of finalists.slice(0, 2)) finalShots.push({ entry: f, opts: { level: 9, strategy: ZC.Z_FILTERED } });
